@@ -1,0 +1,4 @@
+duckdb==1.2.0
+pandas==2.2.3
+python-Levenshtein==0.25.1
+tqdm==4.67.1

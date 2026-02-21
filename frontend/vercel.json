@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://member-lys-api.fly.dev/api/:path*"
+    }
+  ]
+}

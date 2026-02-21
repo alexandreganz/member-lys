@@ -1,0 +1,36 @@
+# fly.toml — generated for member-lys-api
+# Run `fly launch` in this directory to initialise, then `fly deploy` to ship.
+
+app = "member-lys-api"   # change this to whatever name you picked during `fly launch`
+primary_region = "lhr"   # London — change to your preferred region
+
+[build]
+
+[env]
+  DB_PATH = "/data/governance.db"
+
+[mounts]
+  source      = "governance_db"
+  destination = "/data"
+
+[[services]]
+  protocol    = "tcp"
+  internal_port = 8080
+
+  [[services.ports]]
+    port     = 80
+    handlers = ["http"]
+
+  [[services.ports]]
+    port     = 443
+    handlers = ["tls", "http"]
+
+  [services.concurrency]
+    type       = "connections"
+    hard_limit = 25
+    soft_limit = 20
+
+  [[services.tcp_checks]]
+    interval      = "15s"
+    timeout       = "10s"
+    grace_period  = "10s"
