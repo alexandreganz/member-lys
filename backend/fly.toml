@@ -1,36 +1,38 @@
-# fly.toml — generated for member-lys-api
-# Run `fly launch` in this directory to initialise, then `fly deploy` to ship.
+# fly.toml — S&P 500 Governance API
+# Docs: https://fly.io/docs/reference/configuration/
 
-app = "member-lys-api"   # change this to whatever name you picked during `fly launch`
-primary_region = "lhr"   # London — change to your preferred region
+app            = "member-lys-api"
+primary_region = "lhr"   # London — change if needed (e.g. "ord" Chicago, "iad" Virginia)
 
 [build]
 
 [env]
   DB_PATH = "/data/governance.db"
+  PORT    = "8080"
 
-[mounts]
+# Secrets (set these via CLI, never in this file):
+#   flyctl secrets set SEC_API_KEY="..."
+#   flyctl secrets set CORS_ORIGINS="https://your-app.vercel.app"
+
+[http_service]
+  internal_port        = 8080
+  force_https          = true
+  auto_stop_machines   = true
+  auto_start_machines  = true
+  min_machines_running = 1     # keeps one machine hot — uses 1 of 3 free VMs
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval     = "30s"
+    method       = "GET"
+    path         = "/health"
+    timeout      = "5s"
+
+[[mounts]]
   source      = "governance_db"
   destination = "/data"
 
-[[services]]
-  protocol    = "tcp"
-  internal_port = 8080
-
-  [[services.ports]]
-    port     = 80
-    handlers = ["http"]
-
-  [[services.ports]]
-    port     = 443
-    handlers = ["tls", "http"]
-
-  [services.concurrency]
-    type       = "connections"
-    hard_limit = 25
-    soft_limit = 20
-
-  [[services.tcp_checks]]
-    interval      = "15s"
-    timeout       = "10s"
-    grace_period  = "10s"
+[[vm]]
+  cpu_kind  = "shared"
+  cpus      = 1
+  memory_mb = 256

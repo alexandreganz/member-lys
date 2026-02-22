@@ -10,8 +10,18 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import re
 import unicodedata
+import os
+
+import httpx
 
 from db import get_db, close_db, DB_PATH
+
+
+# ---------------------------------------------------------------------------
+# SEC API config
+# ---------------------------------------------------------------------------
+SEC_API_KEY  = os.environ.get("SEC_API_KEY", "")
+SEC_API_URL  = "https://api.sec-api.io/insider-trading"
 
 
 # ---------------------------------------------------------------------------
@@ -25,8 +35,7 @@ def _simple_norm(name: str) -> str:
     name = name.lower()
     name = re.sub(r"\b(jr|sr|ii|iii|iv|phd|md|esq|cpa)\b\.?", "", name)
     name = re.sub(r"[^a-z\s]", "", name)
-    # Remove isolated single-letter tokens (middle initials like "d", "c")
-    name = re.sub(r"\b[a-z]\b", "", name)
+    name = re.sub(r"\b[a-z]\b", "", name)   # remove lone single-letter initials
     name = re.sub(r"\s+", " ", name).strip()
     return name
 
@@ -49,8 +58,11 @@ def _levenshtein(a: str, b: str) -> int:
 
 async def _find_cik_for_director(db, person_id: int, name_normalized: str) -> str | None:
     """
-    Dynamically look up the SEC CIK for a director by matching their last name
-    against insider_transactions for companies they sit on.
+    Runtime fallback: look up the SEC CIK for a director by matching their
+    last name against the person_ciks table (2025 Form-4 filers, grouped by
+    company).  Much more reliable than the old global search because we
+    constrain candidates to companies the director actually sits on.
+
     Caches the result in persons.reporting_owner_cik on success.
     """
     parts = (name_normalized or "").strip().split()
@@ -58,6 +70,7 @@ async def _find_cik_for_director(db, person_id: int, name_normalized: str) -> st
     if len(last_name) < 3:
         return None
 
+    # Companies this director is associated with
     async with db.execute(
         "SELECT DISTINCT ticker FROM director_appearances WHERE person_id = ? AND is_current = 1",
         (person_id,),
@@ -67,10 +80,9 @@ async def _find_cik_for_director(db, person_id: int, name_normalized: str) -> st
     for ticker in tickers:
         async with db.execute(
             """
-            SELECT DISTINCT reporting_owner_cik, reporting_owner_name
-            FROM insider_transactions
+            SELECT DISTINCT reporting_owner_cik, reporting_owner_name, name_normalized
+            FROM person_ciks
             WHERE issuer_ticker = ?
-              AND (is_director = 1 OR is_officer = 1)
               AND LOWER(reporting_owner_name) LIKE ?
             LIMIT 30
             """,
@@ -81,18 +93,15 @@ async def _find_cik_for_director(db, person_id: int, name_normalized: str) -> st
         if not candidates:
             continue
 
-        def _sort_name(n: str) -> str:
-            # Sort tokens alphabetically so "gorsky alex" == "alex gorsky"
-            return " ".join(sorted(n.split()))
-
         best_cik, best_score = None, 999
         for c in candidates:
-            norm = _simple_norm(c["reporting_owner_name"] or "")
-            score = _levenshtein(_sort_name(norm), _sort_name(name_normalized or ""))
+            # Prefer pre-computed normalised name; fall back to on-the-fly normalisation
+            norm = c.get("name_normalized") or _simple_norm(c["reporting_owner_name"] or "")
+            score = _levenshtein(norm, name_normalized or "")
             if score < best_score:
                 best_score, best_cik = score, c["reporting_owner_cik"]
 
-        if best_cik and best_score <= 4:
+        if best_cik and best_score <= 3:
             await db.execute(
                 "UPDATE persons SET reporting_owner_cik = ?, match_confidence = 'dynamic' WHERE person_id = ?",
                 (best_cik, person_id),
@@ -102,6 +111,85 @@ async def _find_cik_for_director(db, person_id: int, name_normalized: str) -> st
 
     return None
 
+
+# ---------------------------------------------------------------------------
+# SEC API — live transaction fetch
+# ---------------------------------------------------------------------------
+
+async def _fetch_sec_transactions(owner_cik: str, page: int, page_size: int) -> dict[str, Any]:
+    """
+    Call the SEC API insider-trading endpoint and normalise the response.
+
+    The API returns one object per Form 4 *filing*, each containing nested
+    nonDerivativeTable.transactions[] and derivativeTable.transactions[].
+    We unnest those into a flat list matching the shape the frontend expects.
+    """
+    if not SEC_API_KEY:
+        return {
+            "total": 0, "page": page, "page_size": page_size,
+            "transactions": [],
+            "error": "SEC_API_KEY env var not set",
+        }
+
+    payload = {
+        "query": f"reportingOwner.cik:{owner_cik}",
+        "from": str(page * page_size),
+        "size": str(min(page_size, 50)),   # API max is 50
+    }
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            SEC_API_URL,
+            json=payload,
+            headers={"Authorization": SEC_API_KEY},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+    # total is { "value": N, "relation": "eq" }
+    total_raw = data.get("total", 0)
+    total = total_raw.get("value", 0) if isinstance(total_raw, dict) else int(total_raw)
+
+    transactions = []
+    # Each item in "transactions" is a Form 4 filing; unnest the actual rows
+    for filing in data.get("transactions", []):
+        issuer = filing.get("issuer", {}) or {}
+        owner  = filing.get("reportingOwner", {}) or {}
+        rel    = (owner.get("relationship", {}) or {})
+
+        base = {
+            "reporting_owner_name": owner.get("name", ""),
+            "issuer_cik":           issuer.get("cik", ""),
+            "issuer_ticker":        issuer.get("tradingSymbol", ""),
+            "issuer_name":          issuer.get("name", ""),
+            "filed_at":             filing.get("filedAt", ""),
+            "form_type":            filing.get("documentType", ""),
+            "is_director":          rel.get("isDirector", False),
+            "is_officer":           rel.get("isOfficer", False),
+            "officer_title":        rel.get("officerTitle", ""),
+            "accession_no":         filing.get("accessionNo", ""),
+        }
+
+        nd = (filing.get("nonDerivativeTable") or {}).get("transactions") or []
+        dv = (filing.get("derivativeTable") or {}).get("transactions") or []
+
+        for i, tx in enumerate(nd + dv):
+            amounts = tx.get("amounts", {}) or {}
+            coding  = tx.get("coding", {}) or {}
+            transactions.append({
+                **base,
+                "id":               f"{filing.get('id', '')}_{i}",
+                "transaction_date": tx.get("transactionDate", ""),
+                "transaction_code": coding.get("code", ""),
+                "security_title":   tx.get("securityTitle", ""),
+                "shares":           amounts.get("shares"),
+                "price_per_share":  amounts.get("pricePerShare"),
+                "acquired_disposed": amounts.get("acquiredDisposedCode", ""),
+            })
+
+    return {"total": total, "page": page, "page_size": page_size, "transactions": transactions}
+
+
 # ---------------------------------------------------------------------------
 # Startup / shutdown
 # ---------------------------------------------------------------------------
@@ -110,9 +198,12 @@ _companies_cache: list[dict] | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not DB_PATH.exists():
-        raise RuntimeError(f"Database not found at {DB_PATH}. Run pipeline/process.py first.")
-    await _warm_companies_cache()
+    if DB_PATH.exists():
+        await _warm_companies_cache()
+    else:
+        # DB not yet uploaded to the volume — start anyway so health checks pass.
+        # API endpoints will return 503 until the DB is present and the app restarts.
+        print(f"WARNING: DB not found at {DB_PATH}. Upload governance.db to /data/ and restart.")
     yield
     await close_db()
 
@@ -123,13 +214,9 @@ _CORS_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:5174",
     "http://127.0.0.1:5173",
-    # Add your Vercel URL here after the first deploy, e.g.:
-    # "https://member-lys.vercel.app",
 ]
 
-# Also accept any origins listed in the CORS_ORIGINS env var (comma-separated)
-import os as _os
-for _o in _os.environ.get("CORS_ORIGINS", "").split(","):
+for _o in os.environ.get("CORS_ORIGINS", "").split(","):
     if _o.strip():
         _CORS_ORIGINS.append(_o.strip())
 
@@ -161,6 +248,8 @@ def row_to_dict(row) -> dict:
 
 @app.get("/api/companies")
 async def list_companies() -> list[dict]:
+    if not DB_PATH.exists():
+        raise HTTPException(status_code=503, detail="Database not yet available. Upload governance.db to /data/.")
     if _companies_cache is None:
         await _warm_companies_cache()
     return _companies_cache  # type: ignore
@@ -179,7 +268,6 @@ async def get_company(ticker: str) -> dict[str, Any]:
 
     company = row_to_dict(company_row)
 
-    # Use MAX(filed_at) so we get exactly the most recent filing's board — no duplicates
     async with db.execute(
         "SELECT MAX(filed_at) AS latest FROM director_appearances WHERE ticker = ?", (ticker,)
     ) as cur:
@@ -260,7 +348,6 @@ async def get_company_network(ticker: str) -> dict:
 
     focal = row_to_dict(focal_row)
 
-    # Latest board for focal company
     async with db.execute(
         "SELECT MAX(filed_at) AS latest FROM director_appearances WHERE ticker = ?", (ticker,)
     ) as cur:
@@ -301,7 +388,6 @@ async def get_company_network(ticker: str) -> dict:
         }
         links.append({"source": dir_id, "target": ticker})
 
-        # Other current seats (is_current = 1 from ETL, or latest per company)
         async with db.execute(
             """
             SELECT DISTINCT da.ticker, c.name, c.sector
@@ -396,12 +482,18 @@ async def get_director_prices(person_id: int) -> dict[str, Any]:
 async def get_director_transactions(
     person_id: int,
     page: int = Query(0, ge=0),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=50),
 ) -> dict[str, Any]:
+    """
+    Returns insider transactions for a director sourced live from the SEC API.
+    Transactions include filings for ALL companies (not just S&P 500) because
+    we look up by the director's unique CIK, not by company.
+    """
     db = await get_db()
 
     async with db.execute(
-        "SELECT reporting_owner_cik, name_normalized FROM persons WHERE person_id = ?", (person_id,)
+        "SELECT reporting_owner_cik, name_normalized FROM persons WHERE person_id = ?",
+        (person_id,),
     ) as cur:
         person_row = await cur.fetchone()
 
@@ -410,36 +502,21 @@ async def get_director_transactions(
 
     owner_cik = person_row["reporting_owner_cik"]
 
-    # Dynamic CIK lookup if not already resolved
+    # Runtime fallback: try to resolve CIK via person_ciks table if not pre-computed
     if not owner_cik:
-        owner_cik = await _find_cik_for_director(db, person_id, person_row["name_normalized"] or "")
+        owner_cik = await _find_cik_for_director(
+            db, person_id, person_row["name_normalized"] or ""
+        )
 
     if not owner_cik:
         return {"total": 0, "page": page, "page_size": page_size, "transactions": []}
 
-    offset = page * page_size
-
-    async with db.execute(
-        "SELECT COUNT(*) as cnt FROM insider_transactions WHERE reporting_owner_cik = ?", (owner_cik,)
-    ) as cur:
-        total = (await cur.fetchone())["cnt"]
-
-    async with db.execute(
-        """
-        SELECT id, reporting_owner_name, issuer_cik, issuer_ticker,
-               transaction_date, filed_at, form_type, transaction_code,
-               security_title, shares, price_per_share, acquired_disposed,
-               is_director, is_officer, officer_title, accession_no
-        FROM insider_transactions
-        WHERE reporting_owner_cik = ?
-        ORDER BY transaction_date DESC, filed_at DESC
-        LIMIT ? OFFSET ?
-        """,
-        (owner_cik, page_size, offset),
-    ) as cur:
-        transactions = [row_to_dict(r) for r in await cur.fetchall()]
-
-    return {"total": total, "page": page, "page_size": page_size, "transactions": transactions}
+    try:
+        return await _fetch_sec_transactions(owner_cik, page, page_size)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=502, detail=f"SEC API error: {e.response.status_code}")
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="SEC API timeout")
 
 
 @app.get("/api/search")
